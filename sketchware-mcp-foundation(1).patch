@@ -1,0 +1,736 @@
+diff --git a/app/src/main/java/pro/sketchware/mcp/McpProtocol.java b/app/src/main/java/pro/sketchware/mcp/McpProtocol.java
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/app/src/main/java/pro/sketchware/mcp/McpProtocol.java
+@@ -0,0 +1,111 @@
++package pro.sketchware.mcp;
++
++import android.content.Context;
++import android.content.pm.PackageInfo;
++import android.content.pm.PackageManager;
++
++import com.google.gson.JsonArray;
++import com.google.gson.JsonElement;
++import com.google.gson.JsonObject;
++
++/** Small JSON-RPC/MCP protocol core shared by the HTTP and STDIO transports. */
++public final class McpProtocol {
++    public static final String PROTOCOL_VERSION = "2025-03-26";
++
++    private McpProtocol() {}
++
++    public static JsonObject handle(Context context, JsonObject request) {
++        JsonElement id = request.get("id");
++        String method = request.has("method") ? request.get("method").getAsString() : "";
++        JsonObject params = request.has("params") && request.get("params").isJsonObject()
++                ? request.getAsJsonObject("params") : new JsonObject();
++
++        // Notifications do not receive JSON-RPC responses.
++        if (method.startsWith("notifications/")) return null;
++
++        switch (method) {
++            case "initialize": {
++                JsonObject result = new JsonObject();
++                result.addProperty("protocolVersion", PROTOCOL_VERSION);
++                JsonObject capabilities = new JsonObject();
++                capabilities.add("tools", new JsonObject());
++                result.add("capabilities", capabilities);
++                JsonObject serverInfo = new JsonObject();
++                serverInfo.addProperty("name", "sketchware-pro-ultra");
++                serverInfo.addProperty("version", "1.0.0");
++                result.add("serverInfo", serverInfo);
++                result.addProperty("instructions",
++                        "This server currently exposes read-only Sketchware app information.");
++                return success(id, result);
++            }
++            case "ping":
++                return success(id, new JsonObject());
++            case "tools/list": {
++                JsonObject tool = new JsonObject();
++                tool.addProperty("name", "sketchware_app_info");
++                tool.addProperty("description", "Read the Sketchware Pro app name, package, and version.");
++                JsonObject schema = new JsonObject();
++                schema.addProperty("type", "object");
++                schema.add("properties", new JsonObject());
++                tool.add("inputSchema", schema);
++                JsonArray tools = new JsonArray();
++                tools.add(tool);
++                JsonObject result = new JsonObject();
++                result.add("tools", tools);
++                return success(id, result);
++            }
++            case "tools/call": {
++                String name = params.has("name") ? params.get("name").getAsString() : "";
++                if (!"sketchware_app_info".equals(name)) {
++                    return error(id, -32602, "Unknown tool: " + name);
++                }
++                JsonObject info = appInfo(context);
++                JsonObject item = new JsonObject();
++                item.addProperty("type", "text");
++                item.addProperty("text", info.toString());
++                JsonArray content = new JsonArray();
++                content.add(item);
++                JsonObject result = new JsonObject();
++                result.add("content", content);
++                result.addProperty("isError", false);
++                return success(id, result);
++            }
++            default:
++                return error(id, -32601, "Method not found: " + method);
++        }
++    }
++
++    private static JsonObject appInfo(Context context) {
++        JsonObject info = new JsonObject();
++        info.addProperty("name", "Sketchware Pro Ultra");
++        info.addProperty("package", context.getPackageName());
++        try {
++            PackageInfo p = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
++            info.addProperty("version", p.versionName == null ? "unknown" : p.versionName);
++            info.addProperty("versionCode", android.os.Build.VERSION.SDK_INT >= 28
++                    ? p.getLongVersionCode() : p.versionCode);
++        } catch (PackageManager.NameNotFoundException e) {
++            info.addProperty("version", "unknown");
++        }
++        return info;
++    }
++
++    private static JsonObject success(JsonElement id, JsonObject result) {
++        JsonObject response = new JsonObject();
++        response.addProperty("jsonrpc", "2.0");
++        if (id != null) response.add("id", id.deepCopy());
++        response.add("result", result);
++        return response;
++    }
++
++    private static JsonObject error(JsonElement id, int code, String message) {
++        JsonObject response = new JsonObject();
++        response.addProperty("jsonrpc", "2.0");
++        if (id != null) response.add("id", id.deepCopy());
++        JsonObject detail = new JsonObject();
++        detail.addProperty("code", code);
++        detail.addProperty("message", message);
++        response.add("error", detail);
++        return response;
++    }
++}
+diff --git a/app/src/main/java/pro/sketchware/mcp/McpHttpServer.java b/app/src/main/java/pro/sketchware/mcp/McpHttpServer.java
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/app/src/main/java/pro/sketchware/mcp/McpHttpServer.java
+@@ -0,0 +1,168 @@
++package pro.sketchware.mcp;
++
++import android.content.Context;
++
++import com.google.gson.Gson;
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
++
++import java.io.BufferedInputStream;
++import java.io.BufferedOutputStream;
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.net.InetAddress;
++import java.net.ServerSocket;
++import java.net.Socket;
++import java.nio.charset.StandardCharsets;
++import java.security.MessageDigest;
++import java.util.Locale;
++
++/**
++ * Minimal request/response MCP Streamable HTTP endpoint.
++ * Bind to loopback unless the user explicitly chooses LAN exposure.
++ */
++public final class McpHttpServer implements AutoCloseable {
++    private static final int MAX_BODY = 1024 * 1024;
++    private final Context context;
++    private final int port;
++    private final String bearerToken;
++    private final InetAddress bindAddress;
++    private final Gson gson = new Gson();
++    private volatile boolean running;
++    private ServerSocket serverSocket;
++    private Thread acceptThread;
++
++    public McpHttpServer(Context context, InetAddress bindAddress, int port, String bearerToken) {
++        if (port < 1 || port > 65535) throw new IllegalArgumentException("Invalid port");
++        if (bearerToken == null || bearerToken.length() < 24) {
++            throw new IllegalArgumentException("Use a random bearer token of at least 24 characters");
++        }
++        this.context = context.getApplicationContext();
++        this.bindAddress = bindAddress;
++        this.port = port;
++        this.bearerToken = bearerToken;
++    }
++
++    public synchronized void start() throws IOException {
++        if (running) return;
++        serverSocket = new ServerSocket(port, 8, bindAddress);
++        running = true;
++        acceptThread = new Thread(this::acceptLoop, "Sketchware-MCP-HTTP");
++        acceptThread.setDaemon(true);
++        acceptThread.start();
++    }
++
++    public boolean isRunning() {
++        return running;
++    }
++
++    private void acceptLoop() {
++        while (running) {
++            try {
++                Socket socket = serverSocket.accept();
++                Thread worker = new Thread(() -> handle(socket), "Sketchware-MCP-HTTP-client");
++                worker.setDaemon(true);
++                worker.start();
++            } catch (IOException e) {
++                if (running) running = false;
++            }
++        }
++    }
++
++    private void handle(Socket socket) {
++        try (Socket client = socket;
++             BufferedInputStream in = new BufferedInputStream(client.getInputStream());
++             BufferedOutputStream out = new BufferedOutputStream(client.getOutputStream())) {
++            String requestLine = readLine(in);
++            if (requestLine == null) return;
++            String[] requestParts = requestLine.split(" ");
++            String method = requestParts.length > 0 ? requestParts[0] : "";
++            int contentLength = 0;
++            String authorization = "";
++            String line;
++            while ((line = readLine(in)) != null && !line.isEmpty()) {
++                int split = line.indexOf(':');
++                if (split < 1) continue;
++                String key = line.substring(0, split).trim().toLowerCase(Locale.ROOT);
++                String value = line.substring(split + 1).trim();
++                if ("content-length".equals(key)) contentLength = Integer.parseInt(value);
++                if ("authorization".equals(key)) authorization = value;
++            }
++
++            if (!"POST".equalsIgnoreCase(method)) {
++                respond(out, 405, "Method Not Allowed", "");
++                return;
++            }
++            if (!constantTimeEquals("Bearer " + bearerToken, authorization)) {
++                respond(out, 401, "Unauthorized", "");
++                return;
++            }
++            if (contentLength < 1 || contentLength > MAX_BODY) {
++                respond(out, 413, "Payload Too Large", "");
++                return;
++            }
++
++            byte[] body = readBody(in, contentLength);
++            JsonObject request = JsonParser.parseString(
++                    new String(body, StandardCharsets.UTF_8)).getAsJsonObject();
++            JsonObject response = McpProtocol.handle(context, request);
++            if (response == null) respond(out, 202, "Accepted", "");
++            else respond(out, 200, "OK", gson.toJson(response));
++        } catch (Exception ignored) {
++            // Malformed requests are closed without exposing internal exception details.
++        }
++    }
++
++    private static String readLine(BufferedInputStream in) throws IOException {
++        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
++        int value;
++        while ((value = in.read()) != -1) {
++            if (value == '\n') break;
++            if (value != '\r') bytes.write(value);
++            if (bytes.size() > 8192) throw new IOException("HTTP header line too long");
++        }
++        if (value == -1 && bytes.size() == 0) return null;
++        return bytes.toString(StandardCharsets.UTF_8.name());
++    }
++
++    private static byte[] readBody(BufferedInputStream in, int length) throws IOException {
++        byte[] body = new byte[length];
++        int offset = 0;
++        while (offset < length) {
++            int count = in.read(body, offset, length - offset);
++            if (count < 0) throw new IOException("Incomplete request body");
++            offset += count;
++        }
++        return body;
++    }
++
++    private static void respond(BufferedOutputStream out, int status, String reason, String body)
++            throws IOException {
++        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
++        String headers = "HTTP/1.1 " + status + " " + reason + "\r\n"
++                + "Content-Type: application/json; charset=utf-8\r\n"
++                + "Content-Length: " + bytes.length + "\r\n"
++                + "Connection: close\r\n\r\n";
++        out.write(headers.getBytes(StandardCharsets.UTF_8));
++        out.write(bytes);
++        out.flush();
++    }
++
++    private static boolean constantTimeEquals(String expected, String actual) {
++        return MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8),
++                actual.getBytes(StandardCharsets.UTF_8));
++    }
++
++    @Override
++    public synchronized void close() {
++        running = false;
++        if (serverSocket != null) {
++            try { serverSocket.close(); } catch (IOException ignored) {}
++            serverSocket = null;
++        }
++        if (acceptThread != null) {
++            acceptThread.interrupt();
++            acceptThread = null;
++        }
++    }
++}
+diff --git a/app/src/main/java/pro/sketchware/mcp/McpStdioServer.java b/app/src/main/java/pro/sketchware/mcp/McpStdioServer.java
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/app/src/main/java/pro/sketchware/mcp/McpStdioServer.java
+@@ -0,0 +1,54 @@
++package pro.sketchware.mcp;
++
++import android.content.Context;
++
++import com.google.gson.Gson;
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
++
++import java.io.BufferedReader;
++import java.io.BufferedWriter;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.InputStreamReader;
++import java.io.OutputStream;
++import java.io.OutputStreamWriter;
++import java.nio.charset.StandardCharsets;
++
++/** Line-delimited JSON-RPC server transport. The caller owns the streams. */
++public final class McpStdioServer {
++    private static final Gson GSON = new Gson();
++
++    private McpStdioServer() {}
++
++    public static void serve(Context context, InputStream input, OutputStream output) throws IOException {
++        BufferedReader reader = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8));
++        BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(output, StandardCharsets.UTF_8));
++        String line;
++        while ((line = reader.readLine()) != null) {
++            if (line.trim().isEmpty()) continue;
++            JsonObject response;
++            try {
++                response = McpProtocol.handle(context, JsonParser.parseString(line).getAsJsonObject());
++            } catch (RuntimeException e) {
++                response = parseError();
++            }
++            if (response != null) {
++                writer.write(GSON.toJson(response));
++                writer.newLine();
++                writer.flush();
++            }
++        }
++    }
++
++    private static JsonObject parseError() {
++        JsonObject response = new JsonObject();
++        response.addProperty("jsonrpc", "2.0");
++        response.add("id", com.google.gson.JsonNull.INSTANCE);
++        JsonObject error = new JsonObject();
++        error.addProperty("code", -32700);
++        error.addProperty("message", "Parse error");
++        response.add("error", error);
++        return response;
++    }
++}
+diff --git a/app/src/main/java/pro/sketchware/mcp/McpClient.java b/app/src/main/java/pro/sketchware/mcp/McpClient.java
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/app/src/main/java/pro/sketchware/mcp/McpClient.java
+@@ -0,0 +1,107 @@
++package pro.sketchware.mcp;
++
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
++
++import java.io.BufferedReader;
++import java.io.BufferedWriter;
++import java.io.Closeable;
++import java.io.IOException;
++import java.io.InputStreamReader;
++import java.io.OutputStreamWriter;
++import java.net.HttpURLConnection;
++import java.net.URL;
++import java.nio.charset.StandardCharsets;
++import java.util.List;
++import java.util.concurrent.atomic.AtomicLong;
++
++/** Request/response MCP client transports for HTTP and STDIO. */
++public final class McpClient {
++    private static final AtomicLong IDS = new AtomicLong(1);
++
++    private McpClient() {}
++
++    public static JsonObject sendHttp(String endpoint, String bearerToken,
++                                      String method, JsonObject params) throws IOException {
++        JsonObject request = makeRequest(method, params);
++        HttpURLConnection connection = (HttpURLConnection) new URL(endpoint).openConnection();
++        connection.setRequestMethod("POST");
++        connection.setConnectTimeout(10000);
++        connection.setReadTimeout(30000);
++        connection.setDoOutput(true);
++        connection.setRequestProperty("Content-Type", "application/json");
++        connection.setRequestProperty("Accept", "application/json");
++        if (bearerToken != null && !bearerToken.isEmpty()) {
++            connection.setRequestProperty("Authorization", "Bearer " + bearerToken);
++        }
++        byte[] body = request.toString().getBytes(StandardCharsets.UTF_8);
++        connection.setFixedLengthStreamingMode(body.length);
++        try {
++            connection.getOutputStream().write(body);
++            int status = connection.getResponseCode();
++            if (status < 200 || status >= 300) {
++                throw new IOException("MCP HTTP request failed with status " + status);
++            }
++            try (BufferedReader reader = new BufferedReader(new InputStreamReader(
++                    connection.getInputStream(), StandardCharsets.UTF_8))) {
++                StringBuilder response = new StringBuilder();
++                String line;
++                while ((line = reader.readLine()) != null) response.append(line);
++                if (response.length() == 0) return new JsonObject();
++                return JsonParser.parseString(response.toString()).getAsJsonObject();
++            }
++        } finally {
++            connection.disconnect();
++        }
++    }
++
++    /** Starts an executable directly; do not pass an untrusted command string. */
++    public static StdioSession startStdio(List<String> commandAndArgs) throws IOException {
++        return new StdioSession(commandAndArgs);
++    }
++
++    private static JsonObject makeRequest(String method, JsonObject params) {
++        JsonObject request = new JsonObject();
++        request.addProperty("jsonrpc", "2.0");
++        request.addProperty("id", IDS.getAndIncrement());
++        request.addProperty("method", method);
++        request.add("params", params == null ? new JsonObject() : params);
++        return request;
++    }
++
++    public static final class StdioSession implements Closeable {
++        private final Process process;
++        private final BufferedWriter writer;
++        private final BufferedReader reader;
++
++        private StdioSession(List<String> commandAndArgs) throws IOException {
++            if (commandAndArgs == null || commandAndArgs.isEmpty()
++                    || commandAndArgs.get(0) == null || commandAndArgs.get(0).trim().isEmpty()) {
++                throw new IllegalArgumentException("Executable command is empty");
++            }
++            process = new ProcessBuilder(commandAndArgs)
++                    .redirectError(ProcessBuilder.Redirect.INHERIT)
++                    .start();
++            writer = new BufferedWriter(new OutputStreamWriter(
++                    process.getOutputStream(), StandardCharsets.UTF_8));
++            reader = new BufferedReader(new InputStreamReader(
++                    process.getInputStream(), StandardCharsets.UTF_8));
++        }
++
++        public synchronized JsonObject send(String method, JsonObject params) throws IOException {
++            writer.write(makeRequest(method, params).toString());
++            writer.newLine();
++            writer.flush();
++            String line = reader.readLine();
++            if (line == null) throw new IOException("MCP STDIO process closed its output");
++            return JsonParser.parseString(line).getAsJsonObject();
++        }
++
++        @Override
++        public void close() {
++            try { writer.close(); } catch (IOException ignored) {}
++            try { reader.close(); } catch (IOException ignored) {}
++            process.destroy();
++        }
++    }
++}
+diff --git a/app/src/main/java/pro/sketchware/mcp/McpSettingsActivity.java b/app/src/main/java/pro/sketchware/mcp/McpSettingsActivity.java
+new file mode 100644
+index 0000000..2222222
+--- /dev/null
++++ b/app/src/main/java/pro/sketchware/mcp/McpSettingsActivity.java
+@@ -0,0 +1,238 @@
++package pro.sketchware.mcp;
++
++import android.content.ClipData;
++import android.content.ClipboardManager;
++import android.content.Context;
++import android.os.Bundle;
++import android.view.View;
++import android.widget.Button;
++import android.widget.EditText;
++import android.widget.LinearLayout;
++import android.widget.ScrollView;
++import android.widget.TextView;
++import android.widget.Toast;
++
++import androidx.annotation.Nullable;
++
++import com.besome.sketch.lib.base.BaseAppCompatActivity;
++import com.google.android.material.appbar.MaterialToolbar;
++import com.google.android.material.dialog.MaterialAlertDialogBuilder;
++import com.google.android.material.materialswitch.MaterialSwitch;
++import com.google.gson.JsonObject;
++
++import java.net.InetAddress;
++import java.security.SecureRandom;
++import java.util.Locale;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++
++/** Basic MCP connection and local HTTP server controls. */
++public class McpSettingsActivity extends BaseAppCompatActivity {
++    private static final int SERVER_PORT = 8765;
++    private final ExecutorService executor = Executors.newSingleThreadExecutor();
++    private McpHttpServer server;
++    private TextView serverStatus;
++    private TextView serverEndpoint;
++    private TextView serverToken;
++    private EditText clientEndpoint;
++    private EditText clientToken;
++    private EditText stdioCommand;
++    private TextView clientResult;
++    private MaterialSwitch lanSwitch;
++
++    @Override
++    public void onCreate(@Nullable Bundle savedInstanceState) {
++        enableEdgeToEdgeNoContrast();
++        super.onCreate(savedInstanceState);
++
++        LinearLayout page = new LinearLayout(this);
++        page.setOrientation(LinearLayout.VERTICAL);
++        page.setPadding(dp(16), dp(8), dp(16), dp(24));
++
++        MaterialToolbar toolbar = new MaterialToolbar(this);
++        toolbar.setTitle("Model Context Protocol");
++        toolbar.setNavigationIcon(androidx.appcompat.R.drawable.abc_ic_ab_back_material);
++        toolbar.setNavigationOnClickListener(v -> finish());
++        page.addView(toolbar, new LinearLayout.LayoutParams(-1, dp(56)));
++
++        ScrollView scroll = new ScrollView(this);
++        LinearLayout content = new LinearLayout(this);
++        content.setOrientation(LinearLayout.VERTICAL);
++        scroll.addView(content);
++        page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
++        setContentView(page);
++
++        addHeading(content, "MCP server");
++        addText(content, "Expose Sketchware Pro tools to an MCP client over HTTP. The server is local-only by default.");
++        lanSwitch = new MaterialSwitch(this);
++        lanSwitch.setText("Allow connections from the local network");
++        content.addView(lanSwitch);
++        serverStatus = addText(content, "Status: stopped");
++        serverEndpoint = addText(content, "Endpoint: http://127.0.0.1:" + SERVER_PORT + "/mcp");
++        serverToken = addText(content, "Access token: generated when the server starts");
++        Button start = addButton(content, "Start HTTP server");
++        Button stop = addButton(content, "Stop HTTP server");
++        Button copyDetails = addButton(content, "Copy endpoint and token");
++        start.setOnClickListener(v -> startServer());
++        stop.setOnClickListener(v -> stopServer());
++        copyDetails.setOnClickListener(v -> copyServerDetails());
++
++        addHeading(content, "MCP HTTP client");
++        addText(content, "Connect to an MCP server using its Streamable HTTP endpoint.");
++        clientEndpoint = addEditText(content, "Server URL, e.g. http://127.0.0.1:3000/mcp");
++        clientToken = addEditText(content, "Bearer token (optional)");
++        Button testHttp = addButton(content, "Test HTTP connection");
++        testHttp.setOnClickListener(v -> testHttpClient());
++
++        addHeading(content, "MCP STDIO client");
++        addText(content, "Launch a local MCP server executable. Enter the executable and arguments separated by spaces; no shell is used.");
++        stdioCommand = addEditText(content, "Executable and arguments, e.g. /path/to/server --stdio");
++        Button testStdio = addButton(content, "Test STDIO connection");
++        testStdio.setOnClickListener(v -> testStdioClient());
++        clientResult = addText(content, "Connection test results will appear here.");
++    }
++
++    private void startServer() {
++        if (server != null && server.isRunning()) {
++            Toast.makeText(this, "MCP server is already running", Toast.LENGTH_SHORT).show();
++            return;
++        }
++        if (lanSwitch.isChecked()) {
++            new MaterialAlertDialogBuilder(this)
++                    .setTitle("Expose MCP server to your network?")
++                    .setMessage("Other devices on the same network may connect if they know the access token. Only continue on a trusted network.")
++                    .setNegativeButton("Cancel", null)
++                    .setPositiveButton("Continue", (dialog, which) -> startServerNow(true))
++                    .show();
++        } else {
++            startServerNow(false);
++        }
++    }
++
++    private void startServerNow(boolean allowLan) {
++        try {
++            String token = getOrCreateToken();
++            InetAddress address = InetAddress.getByName(allowLan ? "0.0.0.0" : "127.0.0.1");
++            server = new McpHttpServer(this, address, SERVER_PORT, token);
++            server.start();
++            String host = allowLan ? "device-local-ip" : "127.0.0.1";
++            serverStatus.setText("Status: running");
++            serverEndpoint.setText("Endpoint: http://" + host + ":" + SERVER_PORT + "/mcp");
++            serverToken.setText("Access token: " + token);
++            Toast.makeText(this, "MCP HTTP server started", Toast.LENGTH_SHORT).show();
++        } catch (Exception e) {
++            server = null;
++            serverStatus.setText("Status: failed to start");
++            Toast.makeText(this, "Could not start MCP server: " + e.getMessage(), Toast.LENGTH_LONG).show();
++        }
++    }
++
++    private String getOrCreateToken() {
++        String existing = getPreferences(MODE_PRIVATE).getString("mcp_http_token", null);
++        if (existing != null && existing.length() >= 24) return existing;
++        byte[] bytes = new byte[32];
++        new SecureRandom().nextBytes(bytes);
++        StringBuilder token = new StringBuilder();
++        for (byte value : bytes) token.append(String.format(Locale.ROOT, "%02x", value & 0xff));
++        String generated = token.toString();
++        getPreferences(MODE_PRIVATE).edit().putString("mcp_http_token", generated).apply();
++        return generated;
++    }
++
++    private void stopServer() {
++        if (server != null) {
++            server.close();
++            server = null;
++        }
++        serverStatus.setText("Status: stopped");
++        Toast.makeText(this, "MCP HTTP server stopped", Toast.LENGTH_SHORT).show();
++    }
++
++    private void copyServerDetails() {
++        String details = serverEndpoint.getText() + "\n" + serverToken.getText();
++        ClipboardManager clipboard = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
++        clipboard.setPrimaryClip(ClipData.newPlainText("MCP server connection", details));
++        Toast.makeText(this, "MCP connection details copied", Toast.LENGTH_SHORT).show();
++    }
++
++    private void testHttpClient() {
++        String endpoint = clientEndpoint.getText().toString().trim();
++        String token = clientToken.getText().toString().trim();
++        if (endpoint.isEmpty()) {
++            clientResult.setText("Enter an HTTP endpoint first.");
++            return;
++        }
++        clientResult.setText("Connecting...");
++        executor.execute(() -> {
++            try {
++                JsonObject response = McpClient.sendHttp(endpoint, token, "initialize", new JsonObject());
++                runOnUiThread(() -> clientResult.setText("HTTP response:\n" + response));
++            } catch (Exception e) {
++                runOnUiThread(() -> clientResult.setText("HTTP connection failed: " + e.getMessage()));
++            }
++        });
++    }
++
++    private void testStdioClient() {
++        String raw = stdioCommand.getText().toString().trim();
++        if (raw.isEmpty()) {
++            clientResult.setText("Enter an executable command first.");
++            return;
++        }
++        String[] parts = raw.split("\\s+");
++        clientResult.setText("Launching STDIO server...");
++        executor.execute(() -> {
++            try (McpClient.StdioSession session =
++                         McpClient.startStdio(java.util.Arrays.asList(parts))) {
++                JsonObject response = session.send("initialize", new JsonObject());
++                runOnUiThread(() -> clientResult.setText("STDIO response:\n" + response));
++            } catch (Exception e) {
++                runOnUiThread(() -> clientResult.setText("STDIO connection failed: " + e.getMessage()));
++            }
++        });
++    }
++
++    private void addHeading(LinearLayout parent, String value) {
++        TextView view = addText(parent, value);
++        view.setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_TitleMedium);
++        view.setPadding(0, dp(20), 0, dp(6));
++    }
++
++    private TextView addText(LinearLayout parent, String value) {
++        TextView view = new TextView(this);
++        view.setText(value);
++        view.setTextSize(14);
++        view.setPadding(0, dp(6), 0, dp(6));
++        parent.addView(view, new LinearLayout.LayoutParams(-1, -2));
++        return view;
++    }
++
++    private Button addButton(LinearLayout parent, String value) {
++        com.google.android.material.button.MaterialButton button =
++                new com.google.android.material.button.MaterialButton(this);
++        button.setText(value);
++        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
++        params.topMargin = dp(6);
++        parent.addView(button, params);
++        return button;
++    }
++
++    private EditText addEditText(LinearLayout parent, String hint) {
++        EditText edit = new EditText(this);
++        edit.setSingleLine(true);
++        edit.setHint(hint);
++        parent.addView(edit, new LinearLayout.LayoutParams(-1, -2));
++        return edit;
++    }
++
++    private int dp(int value) {
++        return Math.round(value * getResources().getDisplayMetrics().density);
++    }
++
++    @Override
++    protected void onDestroy() {
++        stopServer();
++        executor.shutdownNow();
++        super.onDestroy();
++    }
++}
+diff --git a/app/src/main/java/mod/hilal/saif/activities/tools/AppSettings.java b/app/src/main/java/mod/hilal/saif/activities/tools/AppSettings.java
+index 0000000..2222222 100644
+--- a/app/src/main/java/mod/hilal/saif/activities/tools/AppSettings.java
++++ b/app/src/main/java/mod/hilal/saif/activities/tools/AppSettings.java
+@@ -45,5 +45,6 @@ import pro.sketchware.activities.editor.component.ManageCustomComponentActivity;
+ import pro.sketchware.activities.settings.SettingsActivity;
+ import pro.sketchware.databinding.ActivityAppSettingsBinding;
+ import pro.sketchware.databinding.DialogSelectApkToSignBinding;
++import pro.sketchware.mcp.McpSettingsActivity;
+ import pro.sketchware.utility.FileUtil;
+ import pro.sketchware.utility.SketchwareUtil;
+@@ -91,3 +92,4 @@ public class AppSettings extends BaseAppCompatActivity {
+         managersCategory.addLibraryItem(createPreference(R.drawable.ic_mtrl_list, getString(R.string.app_settings_event_manager), getString(R.string.app_settings_event_manager_desc), openSettingsActivity(SettingsActivity.EVENTS_MANAGER_FRAGMENT)), true);
+         managersCategory.addLibraryItem(createPreference(R.drawable.ic_mtrl_box, getString(R.string.app_settings_local_library_manager), getString(R.string.app_settings_local_library_manager_desc), new ActivityLauncher(ManageLocalLibraryActivity.class, new Pair<>("sc_id", "system"))), true);
+         managersCategory.addLibraryItem(createPreference(R.drawable.ic_mtrl_article, Helper.getResString(R.string.design_drawer_menu_title_logcat_reader), Helper.getResString(R.string.design_drawer_menu_subtitle_logcat_reader), new ActivityLauncher(LogReaderActivity.class)), false);
++        managersCategory.addLibraryItem(createPreference(R.drawable.ic_mtrl_settings, "MCP integrations", "Configure MCP HTTP and STDIO connections", new ActivityLauncher(McpSettingsActivity.class)), true);
+
+         LibraryCategoryView generalCategory = new LibraryCategoryView(this);
+         generalCategory.setTitle(getString(R.string.common_word_general));
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 0000000..2222222 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -96,1 +96,2 @@
+         <activity android:name="pro.sketchware.activities.settings.SettingsActivity" />
++        <activity android:name="pro.sketchware.mcp.McpSettingsActivity" android:exported="false" />
+
+         <activity android:name="pro.sketchware.activities.resourceseditor.ResourcesEditorActivity" />
